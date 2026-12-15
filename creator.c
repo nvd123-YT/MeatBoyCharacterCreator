@@ -258,17 +258,29 @@ static int png_encode(SDL_Surface* s, u8** out, size_t* outlen){
   u8* raw = malloc(rawlen);
   if(!raw) return -1;
   SDL_LockSurface(s);
+  /* Paeth-filter every row, like the original atlases: the game's PNG loader
+     stalls on filter-0 rows / single huge IDATs, Paeth + 8192-byte IDATs is what it expects */
   for(int y=0;y<h;y++){
-    raw[(size_t)y*(1+(size_t)w*4)] = 0;
+    u8* dst = raw + (size_t)y*(1+(size_t)w*4);
+    dst[0] = 4;
     const u8* src = (const u8*)s->pixels + (size_t)y * s->pitch;
-    memcpy(raw + (size_t)y*(1+(size_t)w*4) + 1, src, (size_t)w*4);
+    const u8* up = y ? src - s->pitch : NULL;
+    for(size_t i=0;i<(size_t)w*4;i++){
+      int a = i>=4 ? src[i-4] : 0;
+      int b = up ? up[i] : 0;
+      int c = (up && i>=4) ? up[i-4] : 0;
+      int p = a + b - c, pa = abs(p-a), pb = abs(p-b), pc = abs(p-c);
+      int pred = (pa<=pb && pa<=pc) ? a : (pb<=pc ? b : c);
+      dst[1+i] = (u8)(src[i] - pred);
+    }
   }
   SDL_UnlockSurface(s);
   uLongf clen = compressBound(rawlen);
   u8* comp = malloc(clen);
   if(compress2(comp, &clen, raw, rawlen, 6) != Z_OK){ free(raw); free(comp); return -1; }
   free(raw);
-  size_t total = 8 + 25 + 12 + clen + 12;
+  size_t nchunks = (size_t)((clen + 8191) / 8192);
+  size_t total = 8 + 25 + nchunks*12 + clen + 12;
   u8* o = malloc(total);
   u8* p = o;
   memcpy(p, "\x89PNG\r\n\x1a\n", 8); p += 8;
@@ -277,13 +289,16 @@ static int png_encode(SDL_Surface* s, u8** out, size_t* outlen){
   p[16]=8; p[17]=6; p[18]=0; p[19]=0; p[20]=0;
   wr_be32(p+21, (u32)crc32(crc32(0, (Bytef*)"IHDR", 4), p+8, 13));   /* CRC over type + 13 data bytes (not 17!) */
   p += 25;
-  wr_be32(p, (u32)clen); memcpy(p+4, "IDAT", 4);
-  memcpy(p+8, comp, clen);
-  wr_be32(p+8+clen, (u32)crc32(crc32(0, (Bytef*)"IDAT", 4), p+8, clen));
-  p += 12 + clen;
+  for(uLongf off=0; off<clen; off+=8192){
+    uLongf n = clen-off > 8192 ? 8192 : clen-off;
+    wr_be32(p, (u32)n); memcpy(p+4, "IDAT", 4);
+    memcpy(p+8, comp+off, (size_t)n);
+    wr_be32(p+8+n, (u32)crc32(crc32(0, (Bytef*)"IDAT", 4), p+8, (uInt)n));
+    p += 12 + n;
+  }
   free(comp);
   wr_be32(p, 0); memcpy(p+4, "IEND", 4);
-  wr_be32(p+8, (u32)crc32(crc32(0, (Bytef*)"IEND", 4), NULL, 0));
+  wr_be32(p+8, (u32)crc32(0, (Bytef*)"IEND", 4));   /* crc32(crc,NULL,0) returns 0, not the running crc */
   p += 12;
   *out = o; *outlen = (size_t)(p - o);
   return 0;
