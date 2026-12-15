@@ -1,0 +1,7 @@
+*.app/
+MeatBoyCharacterCreator
+*.o
+.DS_Store
+MeatBoyCreator-*/
+tools/hactool
+tools/zstd
