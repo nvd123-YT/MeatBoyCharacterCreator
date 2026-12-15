@@ -275,7 +275,7 @@ static int png_encode(SDL_Surface* s, u8** out, size_t* outlen){
   wr_be32(p, 13); memcpy(p+4, "IHDR", 4);
   wr_be32(p+8, w); wr_be32(p+12, h);
   p[16]=8; p[17]=6; p[18]=0; p[19]=0; p[20]=0;
-  wr_be32(p+21, (u32)crc32(crc32(0, (Bytef*)"IHDR", 4), p+8, 17));
+  wr_be32(p+21, (u32)crc32(crc32(0, (Bytef*)"IHDR", 4), p+8, 13));   /* CRC over type + 13 data bytes (not 17!) */
   p += 25;
   wr_be32(p, (u32)clen); memcpy(p+4, "IDAT", 4);
   memcpy(p+8, comp, clen);
