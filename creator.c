@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <math.h>
 #include "font8x8.h"
 
 typedef uint8_t u8; typedef uint32_t u32;
@@ -67,8 +68,23 @@ static void props_set(int i, float v){
   props_dirty = 1;
 }
 static void props_free(void){ free(props_data); props_data = NULL; props_len = 0; props_count = 0; props_dirty = 0; props_sel = 0; props_view0 = 0; }
+
+/* sprite rects from <char>_coords.itx: records of 5 floats (x, y, w, h normalized; rot, pi/2 = stored rotated) */
+typedef struct { int x, y, w, h, idx; float rot; } Sprite;
+static Sprite* sprites;
+static int spr_count, spr_sel = -1, spr_scroll;
+static int view_sprites, show_outlines = 1;
+
+/* ability presets (toggle: apply donor fields with backup/restore, loud visual state) */
+static int dj_on, tim_on;
+static u8 *dj_backup, *tim_backup;
+static char banner[160];
+static Uint32 banner_until;
+static SDL_Color banner_col = {255,170,60,255};
+static int field_in_set(int f, const int* set, int n){ for(int i=0;i<n;i++) if(set[i]==f) return 1; return 0; }
 static void props_load_for_current(void){
   props_free();
+  free(dj_backup); dj_backup = NULL; free(tim_backup); tim_backup = NULL; dj_on = tim_on = 0; banner[0] = 0;
   if(!romfs_root[0] || !tp_file[0]) return;
   char base[256];
   snprintf(base, sizeof base, "%.*s", (int)strlen(tp_file)-3, tp_file);
@@ -308,6 +324,29 @@ static int tp_load(const char* path){
   dirty_tex = 1;
   undo_n = 0;
   props_load_for_current();
+  /* load sprite rects (.itx next to the atlas) */
+  free(sprites); sprites = NULL; spr_count = 0; spr_sel = -1; spr_scroll = 0;
+  { char base[256], ip[1300];
+    snprintf(base, sizeof base, "%.*s", (int)strlen(tp_file)-3, tp_file);
+    snprintf(ip, sizeof ip, "%s/%s_coords.itx", tp_dir, base);
+    size_t ilen; u8* idata = slurp(ip, &ilen);
+    if(idata && img){
+      int n = (int)(ilen / 20);
+      sprites = malloc(sizeof(Sprite) * (n ? n : 1));
+      for(int i=0;i<n;i++){
+        float v[5]; memcpy(v, idata + i*20, 20);
+        sprites[spr_count].x = (int)(v[0] * img->w + 0.5f);
+        sprites[spr_count].y = (int)(v[1] * img->h + 0.5f);
+        sprites[spr_count].w = (int)(v[2] * img->w + 0.5f);
+        sprites[spr_count].h = (int)(v[3] * img->h + 0.5f);
+        sprites[spr_count].idx = i;
+        sprites[spr_count].rot = v[4];
+        spr_count++;
+      }
+      fprintf(stderr, "creator: %d sprites from %s\n", spr_count, ip);
+    }
+    free(idata);
+  }
   /* fit view */
   g_zoom = 1;
   double fit = VP_W/(double)img->w < VP_H/(double)img->h ? VP_W/(double)img->w : VP_H/(double)img->h;
@@ -797,6 +836,20 @@ static void screen_to_img(int mx, int my, int* ix, int* iy){
   *ix = (int)((mx - g_ox) / g_scale);
   *iy = (int)((my - g_oy) / g_scale);
 }
+static int sprite_at_point(int mx, int my){
+  if(!img || !spr_count) return -1;
+  int ix, iy; screen_to_img(mx, my, &ix, &iy);
+  int best = -1; long ba = 0;
+  for(int i=0;i<spr_count;i++){
+    const Sprite* sp = &sprites[i];
+    if(sp->w<=0 || sp->h<=0) continue;
+    if(ix>=sp->x && ix<sp->x+sp->w && iy>=sp->y && iy<sp->y+sp->h){
+      long a = (long)sp->w * sp->h;
+      if(best<0 || a<ba){ best=i; ba=a; }
+    }
+  }
+  return best;
+}
 static int in_viewport(int mx, int my){ return mx>=VP_X && mx<VP_X+VP_W && my>=VP_Y && my<VP_Y+VP_H; }
 
 static const u8 swatches[][3] = {
@@ -809,7 +862,7 @@ static const u8 swatches[][3] = {
 
 static const char* tool_names[] = {"1 Pick", "2 Swap", "3 Bucket", "4 Brush", "5 Hue +"};
 
-#define BTN_Y0 536
+#define BTN_Y0 528
 #define BTN_H 24
 #define BTN_GAP 24
 #define BTN_COUNT 9
@@ -844,6 +897,29 @@ static void copy_fields_from(const char* donor, const int* idx, int nidx, const 
 }
 static const int kDoubleJumpFields[] = {3,29,38};   /* Kid+Ogmo share these vs Meat Boy/Bandage Girl: field 3 =300 both, 29/38 nonzero both */
 static const int kTimFields[] = {24,26,28,29,30,34,36,38,40,68,69,89};
+static void toggle_preset(int tim){
+  if(!props_data){ set_status("load a character first"); return; }
+  const int* F = tim ? kTimFields : kDoubleJumpFields;
+  int nf = tim ? (int)(sizeof(kTimFields)/sizeof(int)) : (int)(sizeof(kDoubleJumpFields)/sizeof(int));
+  const char* donor = tim ? "Tim" : "kid";
+  const char* what = tim ? "TIM REWIND" : "DOUBLE JUMP";
+  u8** bak = tim ? &tim_backup : &dj_backup;
+  int* on = tim ? &tim_on : &dj_on;
+  banner_col = tim ? (SDL_Color){90,200,240,255} : (SDL_Color){255,170,60,255};
+  if(*on){
+    if(*bak){ memcpy(props_data, *bak, props_len); free(*bak); *bak = NULL; }
+    *on = 0; props_dirty = 1;
+    snprintf(banner, sizeof banner, "%s OFF", what);
+    banner_until = SDL_GetTicks() + 2500;
+    set_status("%s disabled (previous stats restored)", what);
+  } else {
+    free(*bak); *bak = malloc(props_len); memcpy(*bak, props_data, props_len);
+    copy_fields_from(donor, F, nf, what);
+    *on = 1;
+    snprintf(banner, sizeof banner, "%s ENABLED (from %s)", what, donor);
+    banner_until = SDL_GetTicks() + 3500;
+  }
+}
 static void do_copy_stats(void){
   if(!props_data){ set_status("load a character first"); return; }
   char dirp[1300];
@@ -906,6 +982,7 @@ int main(int argc, char** argv){
   } else if(!img){
     if(find_and_load()) set_status("No extracted game found: press E to extract your dump, or drag a .tp file here");
   }
+  if(getenv("CREATOR_VIEW_SPRITES")) view_sprites = 1;
   int running = 1;
   while(running){
     SDL_Event e;
@@ -918,7 +995,11 @@ int main(int argc, char** argv){
       }
       else if(e.type == SDL_MOUSEWHEEL){
         int mx, my; SDL_GetMouseState(&mx, &my);
-        if(props_data && mx < 792 && my >= VP_Y+VP_H){
+        if(view_sprites && in_viewport(mx, my)){
+          spr_scroll += e.wheel.y < 0 ? 8 : -8;
+          if(spr_scroll < 0) spr_scroll = 0;
+        }
+        else if(props_data && mx < 792 && my >= VP_Y+VP_H){
           props_view0 += e.wheel.y > 0 ? -5 : 5;
           if(props_view0 < 0) props_view0 = 0;
           if(props_view0 > props_count - 10) props_view0 = props_count > 10 ? props_count - 10 : 0;
@@ -955,8 +1036,33 @@ int main(int argc, char** argv){
             charsel_open = 1;   /* click the character name to choose who to replace */
           } else {
           mouse_down = 1;
-          if(img && in_viewport(mx, my)){
+          if(my>=VP_Y+6 && my<VP_Y+26 && mx>=VP_X+6 && mx<VP_X+70){ view_sprites=0; }
+          else if(my>=VP_Y+6 && my<VP_Y+26 && mx>=VP_X+76 && mx<VP_X+152){ view_sprites=1; }
+          else if(!view_sprites && my>=VP_Y+6 && my<VP_Y+26 && mx>=VP_X+158 && mx<VP_X+250){ show_outlines=!show_outlines; }
+          else if(img && view_sprites && in_viewport(mx,my)){
+            int cols=8, cellW=VP_W/cols, cellH=78;
+            int col=(mx-VP_X)/cellW, row=(my-VP_Y)/cellH;
+            int want = spr_scroll + row*cols + col;
+            int seen=-1;
+            for(int si=0;si<spr_count;si++){
+              if(sprites[si].w<=0 || sprites[si].h<=0) continue;
+              if(++seen==want){ spr_sel=si; break; }
+            }
+            if(spr_sel>=0 && seen==want){
+              const Sprite* sp=&sprites[spr_sel];
+              double fit = VP_W/(double)img->w < VP_H/(double)img->h ? VP_W/(double)img->w : VP_H/(double)img->h;
+              double ns = (VP_W*0.6/sp->w < VP_H*0.6/sp->h) ? VP_W*0.6/sp->w : VP_H*0.6/sp->h;
+              if(ns<fit*0.5) ns=fit*0.5; if(ns>fit*16) ns=fit*16;
+              g_scale=ns; g_zoom=ns/fit;
+              g_ox = VP_X + (VP_W - sp->w*g_scale)/2 - sp->x*g_scale;
+              g_oy = VP_Y + (VP_H - sp->h*g_scale)/2 - sp->y*g_scale;
+              view_sprites=0;
+              set_status("sprite #%d (%dx%d @%d,%d) — paint tools apply here", sp->idx, sp->w, sp->h, sp->x, sp->y);
+            }
+          }
+          else if(img && in_viewport(mx, my)){
             int ix, iy; screen_to_img(mx, my, &ix, &iy);
+            { int hs=sprite_at_point(mx,my); if(hs>=0) spr_sel=hs; }
             if(ix>=0 && iy>=0 && ix<img->w && iy<img->h){
               u8* p = px_at(ix, iy);
               if(g_tool == 0){ from_r=p[0]; from_g=p[1]; from_b=p[2]; from_a=p[3]; have_from=1; set_status("picked #%02x%02x%02x (swap source)", p[0],p[1],p[2]); }
@@ -968,8 +1074,8 @@ int main(int argc, char** argv){
           }
           /* props rows (below the atlas) */
           if(props_data && my >= VP_Y+VP_H+2 && my < VP_Y+VP_H+22){
-            if(mx >= VP_X+500 && mx < VP_X+650) copy_fields_from("kid", kDoubleJumpFields, (int)(sizeof(kDoubleJumpFields)/sizeof(int)), "Double jump");
-            else if(mx >= VP_X+660 && mx < VP_X+790) copy_fields_from("Tim", kTimFields, (int)(sizeof(kTimFields)/sizeof(int)), "Tim rewind");
+            if(mx >= VP_X+500 && mx < VP_X+650) toggle_preset(0);
+            else if(mx >= VP_X+660 && mx < VP_X+790) toggle_preset(1);
           }
           if(props_data && mx < 792 && my >= VP_Y+VP_H+24 && my < VP_Y+VP_H+24+10*16){
             int row = props_view0 + (my - (VP_Y+VP_H+24)) / 16;
@@ -1025,8 +1131,16 @@ int main(int argc, char** argv){
           case SDLK_RIGHT: if(props_data){ props_set(props_sel, props_get(props_sel)*1.1f); set_status("field %d = %.5g", props_sel, props_get(props_sel)); } break;
           case SDLK_UP: if(e.key.keysym.mod & KMOD_SHIFT){ u8* c = comp_sel==0?&cur_r:comp_sel==1?&cur_g:&cur_b; *c = *c<247? *c+8:255; set_status("color #%02x%02x%02x",cur_r,cur_g,cur_b); } break;
           case SDLK_DOWN: if(e.key.keysym.mod & KMOD_SHIFT){ u8* c = comp_sel==0?&cur_r:comp_sel==1?&cur_g:&cur_b; *c = *c>7? *c-8:0; set_status("color #%02x%02x%02x",cur_r,cur_g,cur_b); } break;
-          case SDLK_PAGEUP: props_view0 = props_view0 > 10 ? props_view0 - 10 : 0; break;
-          case SDLK_PAGEDOWN: props_view0 += 10; if(props_view0 > props_count - 10) props_view0 = props_count > 10 ? props_count - 10 : 0; break;
+          case SDLK_PAGEUP:
+            if(view_sprites){ spr_scroll = spr_scroll > 48 ? spr_scroll - 48 : 0; }
+            else props_view0 = props_view0 > 10 ? props_view0 - 10 : 0;
+            break;
+          case SDLK_PAGEDOWN:
+            if(view_sprites){ spr_scroll += 48; if(spr_scroll > spr_count) spr_scroll = spr_count; }
+            else { props_view0 += 10; if(props_view0 > props_count - 10) props_view0 = props_count > 10 ? props_count - 10 : 0; }
+            break;
+          case SDLK_v: view_sprites = !view_sprites; set_status(view_sprites? "sprites view: click a frame to edit it in the atlas (V toggles)" : "atlas view"); break;
+          case SDLK_o: show_outlines = !show_outlines; break;
           case SDLK_c: do_copy_stats(); break;
           case SDLK_F2: cycle_char(-1); break;
           case SDLK_F3: cycle_char(1); break;
@@ -1074,15 +1188,85 @@ int main(int argc, char** argv){
         SDL_UpdateTexture(tex, NULL, img->pixels, img->pitch);
         dirty_tex = 0;
       }
-      int dw = (int)(img->w * g_scale), dh = (int)(img->h * g_scale);
-      SDL_Rect dst = { (int)g_ox, (int)g_oy, dw, dh };
-      /* clip to viewport */
       SDL_Rect vp = { VP_X, VP_Y, VP_W, VP_H };
-      SDL_Renderer* r2 = ren;
-      (void)r2;
-      SDL_RenderSetClipRect(ren, &vp);
-      SDL_RenderCopy(ren, tex, NULL, &dst);
-      SDL_RenderSetClipRect(ren, NULL);
+      if(view_sprites){
+        /* sprite browser: every .itx frame as a labeled thumbnail, in file order */
+        SDL_RenderSetClipRect(ren, &vp);
+        if(spr_count == 0){
+          draw_text(VP_X+20, VP_Y+20, "No sprite coords found for this character\n(no <name>_coords.itx next to the atlas)", C_DIM, 2);
+        } else {
+          int cols = 8, cellW = VP_W/cols, cellH = 78;
+          int seen = 0;
+          for(int si=0; si<spr_count; si++){
+            const Sprite* sp = &sprites[si];
+            if(sp->w<=0 || sp->h<=0) continue;
+            if(seen < spr_scroll){ seen++; continue; }
+            int pos = seen - spr_scroll;
+            int col = pos%cols, row = pos/cols;
+            if(row*cellH >= VP_H) break;
+            int cx = VP_X+col*cellW, cy = VP_Y+row*cellH;
+            SDL_Rect cell = {cx+2, cy+2, cellW-4, cellH-4};
+            SDL_SetRenderDrawColor(ren, si==spr_sel?64:36, si==spr_sel?84:44, si==spr_sel?104:60, 255);
+            SDL_RenderFillRect(ren, &cell);
+            int rot90 = fabsf(sp->rot) > 0.1f;
+            int sw = rot90? sp->h : sp->w, sh = rot90? sp->w : sp->h;
+            double sc = (cellW-12)/(double)sw < (cellH-24)/(double)sh ? (cellW-12)/(double)sw : (cellH-24)/(double)sh;
+            if(sc < 0.01) sc = 0.01;
+            SDL_Rect src = {sp->x, sp->y, sp->w, sp->h};
+            SDL_Rect dst = {cx+(cellW-(int)(sw*sc))/2, cy+3+(cellH-24-(int)(sh*sc))/2, (int)(sw*sc), (int)(sh*sc)};
+            if(rot90) SDL_RenderCopyEx(ren, tex, &src, &dst, -sp->rot*180.0f/3.14159265f, NULL, SDL_FLIP_NONE);
+            else SDL_RenderCopy(ren, tex, &src, &dst);
+            char ib[48]; snprintf(ib, sizeof ib, "#%d %dx%d", sp->idx, sw, sh);
+            draw_text(cx+5, cy+cellH-18, ib, si==spr_sel? C_ACC : C_DIM, 1);
+            seen++;
+          }
+        }
+        SDL_RenderSetClipRect(ren, NULL);
+      } else {
+        int dw = (int)(img->w * g_scale), dh = (int)(img->h * g_scale);
+        SDL_Rect dst = { (int)g_ox, (int)g_oy, dw, dh };
+        SDL_RenderSetClipRect(ren, &vp);
+        SDL_RenderCopy(ren, tex, NULL, &dst);
+        if(show_outlines && spr_count){
+          SDL_SetRenderDrawColor(ren, 100,125,165,255);
+          for(int si=0;si<spr_count;si++){
+            const Sprite* sp=&sprites[si];
+            if(sp->w<=0||sp->h<=0) continue;
+            SDL_Rect r={(int)(g_ox+sp->x*g_scale),(int)(g_oy+sp->y*g_scale),(int)(sp->w*g_scale),(int)(sp->h*g_scale)};
+            SDL_RenderDrawRect(ren,&r);
+          }
+        }
+        SDL_RenderSetClipRect(ren, NULL);
+        int mx0, my0; SDL_GetMouseState(&mx0, &my0);
+        int hov = sprite_at_point(mx0, my0);
+        if(hov>=0){
+          const Sprite* sp=&sprites[hov];
+          SDL_SetRenderDrawColor(ren,235,235,235,255);
+          SDL_Rect r={(int)(g_ox+sp->x*g_scale),(int)(g_oy+sp->y*g_scale),(int)(sp->w*g_scale),(int)(sp->h*g_scale)};
+          SDL_RenderDrawRect(ren,&r);
+        }
+        if(spr_sel>=0 && spr_sel<spr_count){
+          const Sprite* sp=&sprites[spr_sel];
+          SDL_SetRenderDrawColor(ren,255,170,60,255);
+          for(int o=0;o<2;o++){
+            SDL_Rect r={(int)(g_ox+sp->x*g_scale)-o,(int)(g_oy+sp->y*g_scale)-o,(int)(sp->w*g_scale)+2*o,(int)(sp->h*g_scale)+2*o};
+            SDL_RenderDrawRect(ren,&r);
+          }
+          if(sp->w*g_scale>=40){
+            char ib[64]; snprintf(ib,sizeof ib,"#%d %dx%d @%d,%d",sp->idx,sp->w,sp->h,sp->x,sp->y);
+            draw_text((int)(g_ox+sp->x*g_scale)+3,(int)(g_oy+sp->y*g_scale)+3, ib, C_ACC, 1);
+          }
+        }
+      }
+      /* view toggles (over the atlas corner) */
+      rect(VP_X+6, VP_Y+6, 64, 20, !view_sprites? (SDL_Color){48,60,80,255} : (SDL_Color){30,36,48,255});
+      draw_text(VP_X+10, VP_Y+11, "[Atlas]", C_WHITE, 1);
+      rect(VP_X+76, VP_Y+6, 76, 20, view_sprites? (SDL_Color){48,60,80,255} : (SDL_Color){30,36,48,255});
+      draw_text(VP_X+80, VP_Y+11, "[Sprites]", C_WHITE, 1);
+      if(!view_sprites){
+        rect(VP_X+158, VP_Y+6, 92, 20, show_outlines? (SDL_Color){48,60,80,255} : (SDL_Color){30,36,48,255});
+        draw_text(VP_X+162, VP_Y+11, "[Outlines]", C_WHITE, 1);
+      }
     } else {
       draw_text(VP_X+20, VP_Y+20, "Drop a .tp texture file here\n(or launch with one as the argument)", C_DIM, 2);
     }
@@ -1091,16 +1275,18 @@ int main(int argc, char** argv){
       char ph[160];
       snprintf(ph, sizeof ph, "Props fields %d-%d of %d (scroll: wheel/PgUp/PgDn):", props_view0+1, props_view0+10<props_count?props_view0+10:props_count, props_count);
       draw_text(VP_X, VP_Y+VP_H+8, ph, C_WHITE, 1);
-      rect(VP_X+500, VP_Y+VP_H+2, 150, 18, (SDL_Color){44,54,72,255});
-      frame_rect(VP_X+500, VP_Y+VP_H+2, 150, 18, C_DIM);
-      draw_text(VP_X+506, VP_Y+VP_H+7, "Double jump (Kid)", C_WHITE, 1);
-      rect(VP_X+660, VP_Y+VP_H+2, 130, 18, (SDL_Color){44,54,72,255});
-      frame_rect(VP_X+660, VP_Y+VP_H+2, 130, 18, C_DIM);
-      draw_text(VP_X+666, VP_Y+VP_H+7, "Tim rewind", C_WHITE, 1);
+      rect(VP_X+500, VP_Y+VP_H+2, 150, 18, dj_on? (SDL_Color){214,110,40,255} : (SDL_Color){44,54,72,255});
+      frame_rect(VP_X+500, VP_Y+VP_H+2, 150, 18, dj_on? C_WHITE : C_DIM);
+      draw_text(VP_X+506, VP_Y+VP_H+7, dj_on? "ON: Double jump (Kid)" : "Double jump (Kid)", dj_on? (SDL_Color){20,20,20,255} : C_WHITE, 1);
+      rect(VP_X+660, VP_Y+VP_H+2, 130, 18, tim_on? (SDL_Color){50,170,220,255} : (SDL_Color){44,54,72,255});
+      frame_rect(VP_X+660, VP_Y+VP_H+2, 130, 18, tim_on? C_WHITE : C_DIM);
+      draw_text(VP_X+666, VP_Y+VP_H+7, tim_on? "ON: Tim rewind" : "Tim rewind", tim_on? (SDL_Color){10,30,40,255} : C_WHITE, 1);
       for(int r=0;r<10 && props_view0+r<props_count;r++){
         int i = props_view0 + r;
         int ry = VP_Y+VP_H+24 + r*16;
         if(i==props_sel) rect(VP_X, ry-2, 760, 16, (SDL_Color){48,60,80,255});
+        if(dj_on && field_in_set(i, kDoubleJumpFields, (int)(sizeof(kDoubleJumpFields)/sizeof(int)))) rect(VP_X, ry, 4, 14, (SDL_Color){255,170,60,255});
+        else if(tim_on && field_in_set(i, kTimFields, (int)(sizeof(kTimFields)/sizeof(int)))) rect(VP_X, ry, 4, 14, (SDL_Color){90,200,240,255});
         char lab[48];
         if(i<11) snprintf(lab, sizeof lab, "%s", field_names[i]);
         else if(i>=12 && i<=41) snprintf(lab, sizeof lab, "State slot %d%c", (i-12)/2, i%2? 'B':'A');
@@ -1175,8 +1361,10 @@ int main(int argc, char** argv){
       int ix, iy; screen_to_img(mx, my, &ix, &iy);
       if(ix>=0 && iy>=0 && ix<img->w && iy<img->h){
         u8* p = px_at(ix, iy);
-        char b2[80];
-        snprintf(b2, sizeof b2, "px %d,%d  #%02x%02x%02x a=%d", ix, iy, p[0],p[1],p[2], p[3]);
+        char b2[128];
+        int hov = sprite_at_point(mx,my);
+        if(hov>=0){ const Sprite* sp=&sprites[hov]; snprintf(b2, sizeof b2, "px %d,%d #%02x%02x%02x a=%d  sprite #%d %dx%d @%d,%d", ix, iy, p[0],p[1],p[2],p[3], sp->idx, sp->w, sp->h, sp->x, sp->y); }
+        else snprintf(b2, sizeof b2, "px %d,%d  #%02x%02x%02x a=%d", ix, iy, p[0],p[1],p[2], p[3]);
         draw_text(VP_X+4, VP_Y+VP_H-24, b2, C_ACC, 2);
       }
     }
@@ -1193,6 +1381,14 @@ int main(int argc, char** argv){
         if(i == char_idx) rect(cx-4, cy-3, 200, 26, (SDL_Color){48,60,80,255});
         draw_text(cx, cy, char_list[i], i==char_idx? C_ACC : C_WHITE, 2);
       }
+    }
+    if(SDL_GetTicks() < banner_until){
+      int tw = (int)strlen(banner)*24;
+      SDL_Rect br = {(WINW-tw)/2-12, VP_Y+34, tw+24, 42};
+      SDL_SetRenderDrawColor(ren, 14,16,22,255);
+      SDL_RenderFillRect(ren, &br);
+      frame_rect(br.x, br.y, br.w, br.h, banner_col);
+      draw_text(br.x+12, br.y+11, banner, banner_col, 3);
     }
     SDL_RenderPresent(ren);
     { static int shot_done; static int shot_frames;   /* CREATOR_SHOT=1: dump the framebuffer PPM once (UI verification) */
